@@ -1,87 +1,83 @@
-import { useCallback, useState } from 'react'
-
-export const AUTH_STORAGE_KEY = 'daily-planner:auth:v1'
-export const AUTH_VERSION = 1
-export const MAX_USERNAME_LENGTH = 30
+import { useState, useEffect } from 'react';
+import type { User } from '@supabase/supabase-js';
+import { supabase } from './supabaseClient';
 
 export interface AuthState {
-  isAuthenticated: boolean
-  username: string
+  user: User | null;
+  isAuthenticated: boolean;
+  loading: boolean;
+  error: string | null;
 }
 
-export interface AuthController extends AuthState {
-  login: (username: string) => void
-  logout: () => void
+export interface AuthActions {
+  signIn: (email: string, password: string) => Promise<void>;
+  signUp: (email: string, password: string) => Promise<void>;
+  signOut: () => Promise<void>;
 }
 
-const GUEST: AuthState = { isAuthenticated: false, username: '' }
+export function useAuth(): AuthState & AuthActions {
+  const [user, setUser] = useState<User | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-interface StoredAuth {
-  version?: unknown
-  isAuthenticated?: unknown
-  username?: unknown
-}
+  useEffect(() => {
+    // При старте проверяем текущую сессию
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      setUser(session?.user ?? null);
+      setLoading(false);
+    });
 
-/** Читает mock-сессию. Битые данные и чужая версия считаются выходом. */
-function readAuth(): AuthState {
-  try {
-    const raw = window.localStorage.getItem(AUTH_STORAGE_KEY)
-    if (!raw) return GUEST
+    // Подписываемся на изменения сессии (вход/выход)
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null);
+      setLoading(false);
+    });
 
-    const parsed = JSON.parse(raw) as StoredAuth
-    if (parsed.version !== AUTH_VERSION || parsed.isAuthenticated !== true) {
-      return GUEST
+    return () => subscription.unsubscribe();
+  }, []);
+
+  const signIn = async (email: string, password: string) => {
+    setError(null);
+    const { error } = await supabase.auth.signInWithPassword({
+      email,
+      password,
+    });
+    if (error) {
+      setError(error.message);
+      throw error;
     }
-    if (typeof parsed.username !== 'string') return GUEST
+  };
 
-    const username = parsed.username.trim().slice(0, MAX_USERNAME_LENGTH)
-    if (!username) return GUEST
+  const signUp = async (email: string, password: string) => {
+    setError(null);
+    const { error } = await supabase.auth.signUp({
+      email,
+      password,
+    });
+    if (error) {
+      setError(error.message);
+      throw error;
+    }
+  };
 
-    return { isAuthenticated: true, username }
-  } catch {
-    return GUEST
-  }
-}
+  const signOut = async () => {
+    setError(null);
+    const { error } = await supabase.auth.signOut();
+    if (error) {
+      setError(error.message);
+      throw error;
+    }
+  };
 
-function saveAuth(username: string): void {
-  try {
-    window.localStorage.setItem(
-      AUTH_STORAGE_KEY,
-      JSON.stringify({
-        version: AUTH_VERSION,
-        isAuthenticated: true,
-        username,
-      }),
-    )
-  } catch {
-    // Приватный режим или переполнение — сессия продолжает жить в памяти.
-  }
-}
-
-function removeAuth(): void {
-  try {
-    window.localStorage.removeItem(AUTH_STORAGE_KEY)
-  } catch {
-    // localStorage может быть недоступен — состояние всё равно сбрасываем.
-  }
-}
-
-/** Mock-авторизация: имя в localStorage, без пароля, API и профилей. */
-export function useAuth(): AuthController {
-  const [state, setState] = useState<AuthState>(readAuth)
-
-  const login = useCallback((username: string) => {
-    const trimmed = username.trim().slice(0, MAX_USERNAME_LENGTH)
-    if (!trimmed) return
-
-    saveAuth(trimmed)
-    setState({ isAuthenticated: true, username: trimmed })
-  }, [])
-
-  const logout = useCallback(() => {
-    removeAuth()
-    setState(GUEST)
-  }, [])
-
-  return { ...state, login, logout }
+  return {
+    user,
+    isAuthenticated: !!user,
+    loading,
+    error,
+    signIn,
+    signUp,
+    signOut,
+  };
 }
