@@ -13,9 +13,9 @@ import { useAuth } from './lib/useAuth'
 import { useTasks } from './lib/useTasks'
 
 export default function App() {
-  const { isAuthenticated, username, login, logout } = useAuth()
+  const { user, isAuthenticated, loading, error, signIn, signUp, signOut } = useAuth()
   const { tasks, movedCount, addTask, toggleTask, deleteTask, setPriority } = useTasks()
-  const [selectedDate, setSelectedDate] = useState(todayISO)
+  const [selectedDate, setSelectedDate] = useState(todayISO())
   const [calendarOpen, setCalendarOpen] = useState(false)
   const [bannerDismissed, setBannerDismissed] = useState(false)
 
@@ -30,14 +30,39 @@ export default function App() {
     setCalendarOpen(false)
   }
 
-  function handleLogout() {
+  async function handleLogout() {
     setCalendarOpen(false)
     setBannerDismissed(false)
-    logout()
+    try {
+      await signOut()
+    } catch (err) {
+      console.error('Ошибка при выходе:', err)
+    }
+  }
+
+  // Пока Supabase проверяет сессию — показываем спиннер
+  if (loading) {
+    return (
+      <div style={{
+        minHeight: '100vh',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        background: 'linear-gradient(135deg, #f5f0fa 0%, #ede4f5 100%)',
+      }}>
+        <div style={{
+          fontSize: '16px',
+          color: '#85699f',
+          fontWeight: '500',
+        }}>
+          Загрузка...
+        </div>
+      </div>
+    )
   }
 
   if (!isAuthenticated) {
-    return <LoginScreen onLogin={login} />
+    return <LoginScreen />
   }
 
   return (
@@ -77,7 +102,7 @@ export default function App() {
             </div>
           </div>
 
-          <ProfileMenu username={username} onLogout={handleLogout} />
+          <ProfileMenu />
         </div>
 
         {movedCount > 0 && !bannerDismissed && (

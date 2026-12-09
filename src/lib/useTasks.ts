@@ -1,123 +1,212 @@
-import { useCallback, useEffect, useState } from 'react'
-import type { Task } from '../types'
-import { todayISO } from './date'
-import {
-  completeTask,
-  mergeCarried,
-  moveTaskToPosition,
-  nextPriority,
-  reactivateTask,
-  renumberDay,
-} from './priority'
-import { loadTasks, saveTasks } from './storage'
+import { useState, useEffect, useCallback } from 'react';
+import { supabase } from './supabaseClient';
+import { useAuth } from './useAuth';
 
-export interface TasksController {
-  tasks: Task[]
-  /**
-   * Сколько незавершённых задач числится перенесёнными на сегодня:
-   * `originDate < сегодня` и `date === сегодня`. Считается при запуске.
-   */
-  movedCount: number
-  addTask: (text: string, date: string) => void
-  toggleTask: (id: string) => void
-  deleteTask: (id: string) => void
-  /** Перестановка задачи внутри её дня: position — 1…N. */
-  setPriority: (id: string, position: number) => void
+export interface Task {
+  id: string;
+  user_id: string;
+  text: string;
+  done: boolean;
+  date: string;
+  origin_date: string;
+  priority: number;
+  created_at: string;
 }
 
-/**
- * Автоперенос незавершённых задач на сегодня (PRD, функция 5).
- * Выполняется один раз при запуске, не при переключении дат.
- *
- * Перенесённые задачи встают в начало очереди сегодняшнего дня,
- * сохраняя свой прежний порядок; затем день перенумеровывается 1..N.
- *
- * `movedCount` считает ВСЕ перенесённые задачи, а не только те, что переехали
- * в этом запуске: задачи, перенесённые в прошлых сессиях, уже имеют
- * `date = сегодня`, но остаются с `originDate < date` и всё ещё красные.
- */
-function applyRollover(tasks: Task[]): { tasks: Task[]; movedCount: number } {
-  const today = todayISO()
-  const carriedIds = new Set(
-    tasks.filter((task) => !task.done && task.date < today).map((task) => task.id),
-  )
+export function useTasks() {
+  const { user } = useAuth();
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  const next = carriedIds.size > 0 ? mergeCarried(tasks, today, carriedIds) : tasks
-
-  const movedCount = next.filter(
-    (task) => !task.done && task.originDate < today && task.date === today,
-  ).length
-
-  return { tasks: next, movedCount }
-}
-
-export function useTasks(): TasksController {
-  const [state, setState] = useState(() => {
-    const rolled = applyRollover(loadTasks())
-    return { tasks: rolled.tasks, movedCount: rolled.movedCount }
-  })
-
+  // Загрузка задач при изменении пользователя
   useEffect(() => {
-    saveTasks(state.tasks)
-  }, [state.tasks])
+    if (!user) {
+      setTasks([]);
+      setLoading(false);
+      return;
+    }
 
-  const addTask = useCallback((text: string, date: string) => {
-    const trimmed = text.trim()
-    if (!trimmed) return
+    loadTasks();
+  }, [user]);
 
-    setState((prev) => {
-      const task: Task = {
-        id: crypto.randomUUID(),
-        text: trimmed,
-        date,
-        done: false,
-        createdAt: Date.now(),
-        originDate: date,
-        priority: nextPriority(prev.tasks, date),
+  async function loadTasks() {
+    if (!user) return;
+
+    setLoading(true);
+    setError(null);
+
+    try {
+      const { data, error } = await supabase
+        .from('tasks')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('created_at', { ascending: false });
+
+      if (error) {
+        throw error;
       }
 
-      return { ...prev, tasks: [...prev.tasks, task] }
-    })
-  }, [])
+      setTasks(data || []);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка загрузки задач');
+      console.error('Ошибка загрузки задач:', err);
+    } finally {
+      setLoading(false);
+    }
+  }
 
-  const toggleTask = useCallback((id: string) => {
-    setState((prev) => {
-      const target = prev.tasks.find((task) => task.id === id)
-      if (!target) return prev
+  // Перенумерация приоритетов: невыполненные получают 1,2,3...
+  // Выполненные получают приоритет 0 (и не участвуют в нумерации)
+  const renumberPriorities = useCallback(async (date: string) => {
+    if (!user) return;
 
-      const nextTasks = target.done
-        ? reactivateTask(prev.tasks, id)
-        : completeTask(prev.tasks, id)
+    const { data: tasksOnDate, error } = await supabase
+      .from('tasks')
+      .select('*')
+      .eq('user_id', user.id)
+      .eq('date', date)
+      .order('created_at', { ascending: true });
 
-      if (nextTasks === prev.tasks) return prev
-      return { ...prev, tasks: nextTasks }
-    })
-  }, [])
+    if (error) {
+      console.error('Ошибка при ренумерации:', error);
+      return;
+    }
 
-  const deleteTask = useCallback((id: string) => {
-    setState((prev) => {
-      const target = prev.tasks.find((task) => task.id === id)
-      if (!target) return prev
+    let activeIndex = 1;
 
-      const remaining = prev.tasks.filter((task) => task.id !== id)
-      return { ...prev, tasks: renumberDay(remaining, target.date) }
-    })
-  }, [])
+    for (const task of tasksOnDate) {
+      const newPriority = task.done ? 0 : activeIndex;
+      if (!task.done) activeIndex++;
 
-  const setPriority = useCallback((id: string, position: number) => {
-    setState((prev) => {
-      const nextTasks = moveTaskToPosition(prev.tasks, id, position)
-      if (nextTasks === prev.tasks) return prev
-      return { ...prev, tasks: nextTasks }
-    })
-  }, [])
+      if (task.priority !== newPriority) {
+        await supabase
+          .from('tasks')
+          .update({ priority: newPriority })
+          .eq('id', task.id)
+          .eq('user_id', user.id);
+      }
+    }
+
+    await loadTasks();
+  }, [user]);
+
+  const addTask = useCallback(async (text: string, date: string) => {
+    if (!user || !text.trim()) return;
+
+    const newTask = {
+      user_id: user.id,
+      text: text.trim(),
+      done: false,
+      date: date,
+      origin_date: date,
+      priority: 0,
+    };
+
+    try {
+      const { error } = await supabase
+        .from('tasks')
+        .insert([newTask])
+        .select()
+        .single();
+
+      if (error) {
+        throw error;
+      }
+
+      await renumberPriorities(date);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка добавления задачи');
+      console.error('Ошибка добавления задачи:', err);
+    }
+  }, [user, renumberPriorities]);
+
+  const toggleTask = useCallback(async (taskId: string) => {
+    const task = tasks.find((t) => t.id === taskId);
+    if (!task) return;
+
+    try {
+      const { error } = await supabase
+        .from('tasks')
+        .update({ done: !task.done })
+        .eq('id', taskId)
+        .eq('user_id', user!.id);
+
+      if (error) {
+        throw error;
+      }
+
+      setTasks((prev) =>
+        prev.map((t) => (t.id === taskId ? { ...t, done: !t.done } : t))
+      );
+
+      // Пересчитываем приоритеты после изменения статуса
+      await renumberPriorities(task.date);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка обновления задачи');
+      console.error('Ошибка обновления задачи:', err);
+    }
+  }, [tasks, user, renumberPriorities]);
+
+  const deleteTask = useCallback(async (taskId: string) => {
+    const task = tasks.find((t) => t.id === taskId);
+    if (!task) return;
+
+    try {
+      const { error } = await supabase
+        .from('tasks')
+        .delete()
+        .eq('id', taskId)
+        .eq('user_id', user!.id);
+
+      if (error) {
+        throw error;
+      }
+
+      setTasks((prev) => prev.filter((t) => t.id !== taskId));
+
+      await renumberPriorities(task.date);
+    } catch (err: any) {
+      setError(err.message || 'Ошибка удаления задачи');
+      console.error('Ошибка удаления задачи:', err);
+    }
+  }, [tasks, user, renumberPriorities]);
+
+  const setPriority = useCallback(async (taskId: string, priority: number) => {
+    try {
+      const { error } = await supabase
+        .from('tasks')
+        .update({ priority })
+        .eq('id', taskId)
+        .eq('user_id', user!.id);
+
+      if (error) {
+        throw error;
+      }
+
+      setTasks((prev) =>
+        prev.map((t) => (t.id === taskId ? { ...t, priority } : t))
+      );
+    } catch (err: any) {
+      setError(err.message || 'Ошибка обновления приоритета');
+      console.error('Ошибка обновления приоритета:', err);
+    }
+  }, [user]);
+
+  // Подсчёт перенесённых задач
+  const movedCount = tasks.filter(
+    (task) => task.origin_date !== task.date
+  ).length;
 
   return {
-    tasks: state.tasks,
-    movedCount: state.movedCount,
+    tasks,
+    movedCount,
+    loading,
+    error,
     addTask,
     toggleTask,
     deleteTask,
     setPriority,
-  }
+    refreshTasks: loadTasks,
+  };
 }
