@@ -1,23 +1,28 @@
 import { useState, useEffect, useCallback } from 'react';
 import { supabase } from './supabaseClient';
+import { mergeCarried } from './priority';
+import { todayISO } from './date';
 import { useAuth } from './useAuth';
+import type { Task } from '../types';
 
-export interface Task {
-  id: string;
-  user_id: string;
-  text: string;
-  done: boolean;
-  date: string;
-  origin_date: string;
-  priority: number;
-  created_at: string;
-}
+type TaskWithCarried = Task & { isCarried?: boolean };
 
 export function useTasks() {
   const { user } = useAuth();
-  const [tasks, setTasks] = useState<Task[]>([]);
+  const [tasks, setTasks] = useState<TaskWithCarried[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Маппинг из snake_case (Supabase) в camelCase (приложение)
+  const mapTask = (t: any): Task => ({
+    id: t.id,
+    text: t.text,
+    date: t.date,
+    done: t.done,
+    createdAt: new Date(t.created_at).getTime(),
+    originDate: t.origin_date,
+    priority: t.priority,
+  });
 
   // Загрузка задач при изменении пользователя
   useEffect(() => {
@@ -47,7 +52,42 @@ export function useTasks() {
         throw error;
       }
 
-      setTasks(data || []);
+      const loadedTasks = (data || []).map(mapTask);
+      const today = todayISO();
+
+      // Находим невыполненные задачи с прошлых дат (просроченные)
+      const carriedIds = new Set(
+        loadedTasks
+          .filter((t) => !t.done && t.date < today)
+          .map((t) => t.id)
+      );
+
+      // Если есть перенесённые задачи — применяем mergeCarried
+      if (carriedIds.size > 0) {
+        const merged = mergeCarried(loadedTasks, today, carriedIds);
+
+        // Помечаем перенесённые задачи для визуального выделения
+        const markedTasks = merged.map((t) => ({
+          ...t,
+          isCarried: carriedIds.has(t.id),
+        }));
+
+        // Фикс: записываем приоритеты ВСЕХ активных задач сегодняшнего дня
+        // (раньше записывали только carried → у обычных оставались старые приоритеты → дубликаты)
+        for (const task of markedTasks) {
+          if (task.date === today && !task.done) {
+            await supabase
+              .from('tasks')
+              .update({ date: today, priority: task.priority })
+              .eq('id', task.id)
+              .eq('user_id', user.id);
+          }
+        }
+
+        setTasks(markedTasks);
+      } else {
+        setTasks(loadedTasks);
+      }
     } catch (err: any) {
       setError(err.message || 'Ошибка загрузки задач');
       console.error('Ошибка загрузки задач:', err);
@@ -195,7 +235,7 @@ export function useTasks() {
 
   // Подсчёт перенесённых задач
   const movedCount = tasks.filter(
-    (task) => task.origin_date !== task.date
+    (task) => task.originDate !== task.date
   ).length;
 
   return {
